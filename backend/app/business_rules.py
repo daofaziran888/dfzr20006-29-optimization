@@ -257,38 +257,26 @@ def drill_to_training(drill_id: int) -> dict[str, Any]:
 # Cross-module flow 7: 设备检测 → 物资供应
 # ===========================================================================
 
-def equip_inspect_to_supply(inspect_id: int) -> dict[str, Any]:
-    """设备检测不合格时自动生成物资供应申请。"""
-    insp = store.find("equip_inspect", inspect_id)
-    if insp is None:
-        return {"ok": False, "message": f"检测记录 {inspect_id} 不存在"}
-    if insp.get("status") != "已确认":
-        return {"ok": False, "message": "检测记录未确认"}
+def equip_inspect_to_supply(
+    inspect_id: int,
+    *,
+    model: Any = None,
+    operator: str = "",
+    source: str = "detail",
+) -> dict[str, Any]:
+    """设备检测不合格时生成物资申请；同一检测事项只保留一份有效受理记录。
 
-    result = str(insp.get("检测结果", ""))
-    if "合格" in result and "不合格" not in result:
-        return {"ok": False, "message": "设备检测合格，无需补充物资"}
+    详情申领和批次申领都走 ``services.supply_claim.ensure_claim``，因此接口
+    失败重试、详情与批次并发提交都不会重复写入。
+    """
+    from app.services import supply_claim
 
-    # 自动生成物资申请
-    supplies = store.rows("supply_chain")
-    new_id = max((int(row.get("id", 0)) for row in supplies), default=0) + 1
-    supply = {
-        "id": new_id,
-        "物资名称": f"{insp.get('设备名称', '')} 备件及维修材料",
-        "规格型号": f"检测问题: {result}",
-        "申请数量": 1,
-        "紧急程度": "紧急" if insp.get("abnormal") else "普通",
-        "登记编号": f"SUPP-E{inspect_id}",
-        "负责人": insp.get("负责人", "矿长"),
-        "生效版本": "v1",
-        "备注说明": f"由设备检测记录 {inspect_id} 自动生成",
-        "status": "草稿",
-        "pending": True,
-        "abnormal": insp.get("abnormal", False),
-        "source_equip_inspect_id": inspect_id,
-    }
-    supplies.append(supply)
-    return {"ok": True, "message": f"已自动生成物资申请 {new_id}", "supply": supply}
+    return supply_claim.ensure_claim(
+        inspect_id,
+        model=model,
+        operator=operator,
+        source=source,
+    )
 
 
 # ===========================================================================

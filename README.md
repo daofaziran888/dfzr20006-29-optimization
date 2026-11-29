@@ -69,6 +69,32 @@ npm run dev
 | 闭坑审查 | `closure_audit` | 闭坑方案 | 闭坑范围、回填方案、复垦面积 |
 | 物资供应 | `supply_chain` | 物资申请 | 物资名称、规格型号、申请数量 |
 
+## 设备申领（检测不合格 → 物资供应）
+
+设备检测不合格后可以两种方式发起申领，二者共用同一条受理记录：
+
+- 详情申领：`POST /api/cross/equip-to-supply/{inspect_id}`，可带 `model`、`operator`。
+- 批量申领：`POST /api/cross/equip-claim-batches`，`inspect_ids` 多选设备，
+  `models` 按检测记录指定型号，逐台办理并返回逐设备回执。
+
+关键约束：
+
+- 唯一键是检测事项；带固定资产编号时同一台设备的其它检测记录也归并到
+  同一份申领。接口失败重试、详情与批次并发提交都只落一条记录。
+- 型号兼容必须明示（检测记录 `兼容型号` 字段，或内置提升机 A/B 型规则）；
+  只有明示兼容的型号能回查、复用已有申领，重试不会把 A、B 型各计一件。
+- 型号不同但设备不同的两条记录分别受理、分别审批。
+- 规格未核实的设备进入“待补料”，回执 `success=false`，不能审批；
+  补料后再审批。
+- 批次在等待补料或断线后可用 `POST /api/cross/equip-claim-batches/{id}/resume`
+  按实际受理记录续做，已受理的设备不会重复建单。
+- 审批 `POST /api/cross/equip-claims/{claim_id}/approve` 需给出实际采购型号，
+  状态回写到设备检测记录的“批次待办”“实际采购型号”字段。
+
+相关只读接口：`GET /api/cross/equip-claims`、`GET /api/cross/equip-claims/pending`、
+`GET /api/cross/equip-inspect/{inspect_id}/claim`、`GET /api/cross/equip-inspect/{inspect_id}/todos`，
+前端页面为 `/supply_claim`。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。

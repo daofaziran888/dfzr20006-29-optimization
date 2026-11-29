@@ -1,10 +1,12 @@
 """跨模块业务流程API端点。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from typing import Any
+
+from fastapi import APIRouter, Body, Query
 
 from app import business_rules as br
-from app.schemas import ActionResult
+from app.services import supply_claim
 from app.store import store
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块流程"])
@@ -82,9 +84,167 @@ def drill_to_training(drill_id: int) -> dict:
 # ---- Flow 7: 设备检测 → 物资供应 ----
 
 @router.post("/equip-to-supply/{inspect_id}")
-def equip_to_supply(inspect_id: int) -> dict:
-    """设备检测不合格时自动生成物资供应申请。"""
-    return br.equip_inspect_to_supply(inspect_id)
+def equip_to_supply(
+    inspect_id: int,
+    payload: dict[str, Any] | None = Body(default=None),
+) -> dict:
+    """设备检测不合格时生成/复用物资申领（详情入口，幂等）。"""
+    body = payload or {}
+    return br.equip_inspect_to_supply(
+        inspect_id,
+        model=body.get("model") or body.get("规格型号") or body.get("claim_model"),
+        operator=str(body.get("operator") or ""),
+        source=str(body.get("source") or "detail"),
+    )
+
+
+@router.get("/equip-inspect/{inspect_id}/claim")
+def equip_claim_for_inspect(inspect_id: int, model: str | None = Query(default=None)) -> dict:
+    """回查检测事项的有效申领；型号必须明示兼容才能回查。"""
+    claim = supply_claim.find_active_claim(inspect_id, model)
+    if claim is None:
+        return {"ok": False, "message": "该检测事项暂无有效申领", "claim": None, "receipt": None}
+    return {
+        "ok": True,
+        "message": "已找到有效申领",
+        "claim": claim,
+        "receipt": supply_claim.claim_receipt(claim, reused=True),
+    }
+
+
+@router.post("/equip-claim-batches")
+def create_equip_claim_batch(payload: dict[str, Any] = Body(...)) -> dict:
+    """多选设备后逐台办理，返回逐设备申领回执。"""
+    return supply_claim.create_batch(
+        payload.get("inspect_ids") or payload.get("ids"),
+        items=payload.get("items"),
+        models=payload.get("models"),
+        operator=str(payload.get("operator") or ""),
+        remark=str(payload.get("remark") or ""),
+        stop_after=payload.get("stop_after"),
+        pause_on_material=bool(payload.get("pause_on_material")),
+    )
+
+
+@router.get("/equip-claim-batches")
+def list_equip_claim_batches() -> dict:
+    batches = supply_claim.list_batches()
+    return {"ok": True, "batches": batches, "count": len(batches)}
+
+
+@router.get("/equip-claim-batches/{batch_id}")
+def get_equip_claim_batch(batch_id: int) -> dict:
+    batch = supply_claim.get_batch(batch_id)
+    if batch is None:
+        return {"ok": False, "message": f"批次 {batch_id} 不存在", "batch_id": batch_id}
+    return batch
+
+
+@router.post("/equip-claim-batches/{batch_id}/resume")
+def resume_equip_claim_batch(
+    batch_id: int,
+    payload: dict[str, Any] | None = Body(default=None),
+) -> dict:
+    """断线续做：按已落库的受理记录恢复实际进度，不重复建单。"""
+    body = payload or {}
+    batch = supply_claim.resume_batch(
+        batch_id,
+        models=body.get("models"),
+        inspect_ids=body.get("inspect_ids") or body.get("ids"),
+        items=body.get("items"),
+        operator=str(body.get("operator") or ""),
+    )
+    if batch is None:
+        return {"ok": False, "message": f"批次 {batch_id} 不存在", "batch_id": batch_id}
+    return batch
+
+
+@router.get("/equip-claims")
+def list_equip_claims(
+    inspect_id: int | None = Query(default=None),
+    batch_id: int | None = Query(default=None),
+    state: str | None = Query(default=None),
+) -> dict:
+    receipts = supply_claim.list_claims(inspect_id=inspect_id, batch_id=batch_id, state=state)
+    return {"ok": True, "claims": receipts, "receipts": receipts, "count": len(receipts)}
+
+
+@router.get("/equip-claims/pending")
+def pending_equip_claims() -> dict:
+    receipts = supply_claim.pending_claims()
+    return {"ok": True, "claims": receipts, "receipts": receipts, "count": len(receipts)}
+
+
+@router.get("/equip-inspect/{inspect_id}/todos")
+def equip_claim_todos(inspect_id: int, batch_id: int | None = Query(default=None)) -> dict:
+    """设备端批次待办：读取受理状态回写后的设备记录。"""
+    inspect = store.find("equip_inspect", inspect_id)
+    if inspect is None:
+        return {"ok": False, "message": f"检测记录 {inspect_id} 不存在"}
+    receipts = supply_claim.list_claims(inspect_id=inspect_id)
+    if batch_id is not None:
+        receipts = [item for item in receipts if item.get("batch_id") == batch_id]
+    return {
+        "ok": True,
+        "inspect_id": inspect_id,
+        "equipment": inspect.get("设备名称"),
+        "claim_state": inspect.get("申领状态", ""),
+        "batch_todo": inspect.get("批次待办", ""),
+        "claim_id": inspect.get("申领记录"),
+        "receipt_no": inspect.get("申领回执", ""),
+        "batch_id": inspect.get("申领批次"),
+        "actual_model": inspect.get("实际采购型号", ""),
+        "claims": receipts,
+    }
+
+
+@router.get("/equip-claims/{claim_id}")
+def get_equip_claim(claim_id: int) -> dict:
+    detail = supply_claim.claim_detail(claim_id)
+    if detail is None:
+        return {"ok": False, "message": f"申领 {claim_id} 不存在"}
+    return {"ok": True, **detail}
+
+
+@router.post("/equip-claims/{claim_id}/supplement")
+def supplement_equip_claim(claim_id: int, payload: dict[str, Any] = Body(...)) -> dict:
+    """给规格未核实的设备单独补录材料，补录后仍需逐设备审批。"""
+    return supply_claim.supplement_claim(
+        claim_id,
+        model=payload.get("model") or payload.get("规格型号"),
+        quantity=payload.get("quantity") or payload.get("申请数量"),
+        operator=str(payload.get("operator") or ""),
+        note=str(payload.get("note") or ""),
+        material_note=str(payload.get("material_note") or ""),
+    )
+
+
+@router.post("/equip-claims/{claim_id}/approve")
+def approve_equip_claim(claim_id: int, payload: dict[str, Any] | None = Body(default=None)) -> dict:
+    """按逐设备申领回执实际审批，核对买 A 型还是 B 型，并回写设备端待办。"""
+    body = payload or {}
+    return supply_claim.approve_claim(
+        claim_id,
+        actual_model=body.get("model") or body.get("actual_model") or body.get("规格型号"),
+        approver=str(body.get("approver") or body.get("operator") or ""),
+        note=str(body.get("note") or ""),
+    )
+
+
+@router.post("/equip-claim-approvals")
+def approve_equip_claims(payload: dict[str, Any] = Body(...)) -> dict:
+    """物资供应批量审批：逐张回执核对实际型号，返回谁还能继续办理。"""
+    return supply_claim.approve_claims(
+        payload.get("approvals") or payload.get("items") or [],
+        approver=str(payload.get("approver") or ""),
+        note=str(payload.get("note") or ""),
+    )
+
+
+@router.post("/equip-claims-reconcile")
+def reconcile_equip_claims() -> dict:
+    """回查兼容历史已受理的单独申领，合并重复记录并给出实际进度。"""
+    return supply_claim.reconcile_claims()
 
 
 # ---- Flow 8: 事故上报 → 隐患整改 → 闭坑审查 ----
